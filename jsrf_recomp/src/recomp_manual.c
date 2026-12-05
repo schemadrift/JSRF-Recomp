@@ -1199,15 +1199,255 @@ static int skip_intro_on(void)
 }
 
 extern void sub_00024620_gen(void);
+static int guest_range_ok(uint32_t va, uint32_t bytes);   /* below */
+
+/* ── True high-Hz game steps (RECOMP_LOGIC_HZ > 60) ─────────────────────────
+ * JSRF advances one discrete step per flip. Raising LOGIC_HZ alone makes the
+ * sim run fast; the authored per-step dt lives at guest 0x001C4548 (= 1/60).
+ * jsrf_apply_timestep() sets scale=60/Hz and s_step_dt=1/LOGIC_HZ. Gen code
+ * must call jsrf_guest_dt() instead of MEMF(0x1C4548) (tools/patch_step_dt.py);
+ * the .rdata bits stay 1/60. Also patch loc_000636BB idiv guards there.
+ * RECOMP_STEP_SCALE overrides the scale (e.g. 0.5); 1 keeps Xbox dt. */
+static int   s_step_hz = 60;
+static float s_step_dt = 1.0f / 60.0f;
+static float s_step_scale = 1.0f;
+static int   s_step_inited;
+
+float jsrf_step_dt(void)     { return s_step_dt; }
+/* Gen probe/accel patches call this; RECOMP_STEP_NO_SKATE=1 → 1.0. */
+float jsrf_step_scale(void)
+{
+    if (getenv("RECOMP_STEP_NO_SKATE") && getenv("RECOMP_STEP_NO_SKATE")[0] == '1')
+        return 1.0f;
+    return s_step_scale;
+}
+int   jsrf_step_hz(void)     { return s_step_hz; }
+
+/* Gen code calls this instead of MEMF(0x1C4548) (see tools/patch_step_dt.py).
+ * We must NOT rewrite the guest word: some paths compare its bit pattern
+ * (0x3C888889) and integer-divide by values derived from a patched float,
+ * which hard-crashed (0xC0000094) when the .rdata slot was overwritten. */
+float jsrf_guest_dt(void)
+{
+    if (s_step_inited && fabsf(s_step_scale - 1.0f) > 1e-6f)
+        return s_step_dt;
+    if (guest_range_ok(0x001C4548u, 4u))
+        return MEMF(0x001C4548u);
+    return 1.0f / 60.0f;
+}
+
+void jsrf_apply_timestep(void)
+{
+    const char *le = getenv("RECOMP_LOGIC_HZ");
+    const char *ss = getenv("RECOMP_STEP_SCALE");
+    int hz = 60;
+
+    if (s_step_inited)
+        return;
+    s_step_inited = 1;
+    if (le && le[0])
+        hz = atoi(le);
+    if (hz < 0)
+        hz = 60;
+    if (hz == 0) {
+        /* Pacing off: keep authored 60 Hz dt so an uncapped GPU does not
+         * also invent a new step size. */
+        s_step_hz = 60;
+        s_step_dt = 1.0f / 60.0f;
+        s_step_scale = 1.0f;
+        fprintf(stderr, "[STEP] LOGIC_HZ=0 (uncapped flips); guest dt left at 1/60\n");
+        return;
+    }
+    if (hz > 240)
+        hz = 240;
+    s_step_hz = hz;
+    s_step_dt = 1.0f / (float)hz;
+    s_step_scale = 60.0f / (float)hz;
+    if (ss && ss[0]) {
+        float o = (float)atof(ss);
+        if (o > 0.05f && o <= 4.0f) {
+            s_step_scale = o;
+            s_step_dt = (1.0f / 60.0f) * o;
+        }
+    }
+    if (fabsf(s_step_scale - 1.0f) < 1e-6f) {
+        fprintf(stderr, "[STEP] authentic %.8f s/step (LOGIC_HZ=%d)\n",
+                s_step_dt, s_step_hz);
+        return;
+    }
+    fprintf(stderr, "[STEP] dt reads -> %.8f (LOGIC_HZ=%d scale=%.4f; "
+            "0x1C4548 via jsrf_guest_dt; skate probe 0x1CA428 / accel 0x1CD478 "
+            "via jsrf_step_scale in gen)\n",
+            s_step_dt, s_step_hz, s_step_scale);
+}
 
 void sub_00024620(void)                     /* start a fade: (colour, step) cdecl */
 {
     if (logo_skipping) {
         MEM32(g_esp + 4) = 0xFF000000u;     /* black, opaque */
         MEMF(g_esp + 8) = 1.0f;             /* whole way in one frame */
+    } else if (s_step_inited && fabsf(s_step_scale - 1.0f) > 1e-6f
+               && !getenv("RECOMP_STEP_NO_FADE")) {
+        /* Fade step is alpha per flip; at 2x flips use half step.
+         * RECOMP_STEP_NO_FADE=1 skips this (debug). */
+        float step = MEMF(g_esp + 8);
+        if (step > 0.0f && step < 1.0f)
+            MEMF(g_esp + 8) = step * s_step_scale;
     }
     sub_00024620_gen();
 }
+
+/* ── Frame-unit skate motion at LOGIC_HZ>60 ────────────────────────────────
+ * Cruise displacement is NOT *dt: sub_0008C790 steps with probe length
+ * MEMF(0x1CA428)=5.0 (patched in gen to * jsrf_step_scale()). CD4 accel
+ * MEMF(0x1CD478) is patched the same way. Parent thunks only fix integer
+ * frame timers; special-state pos+=vel still needs a post ΔCA4 scale.
+ * RECOMP_STEP_NO_SKATE=1 makes jsrf_step_scale() return 1 for gen patches
+ * and disables these wraps. */
+static int s_skate_scale_depth;
+static int s_skate_scale_logged;
+static unsigned s_skate_scale_hits;
+static double  s_skate_move_sum;
+static unsigned s_skate_move_n;
+static DWORD   s_skate_log_ms;
+
+static int skate_scale_wanted(void)
+{
+    static int no_skate = -1;
+    if (no_skate < 0)
+        no_skate = getenv("RECOMP_STEP_NO_SKATE") && getenv("RECOMP_STEP_NO_SKATE")[0] == '1';
+    return s_step_inited && !no_skate && fabsf(s_step_scale - 1.0f) > 1e-6f;
+}
+
+static void skate_note_move(uint32_t self, const float *p0)
+{
+    float p1[3], dist;
+    if (!guest_range_ok(self + 0xCA4u, 12u))
+        return;
+    p1[0] = MEMF(self + 0xCA4u);
+    p1[1] = MEMF(self + 0xCA8u);
+    p1[2] = MEMF(self + 0xCACu);
+    dist = sqrtf((p1[0] - p0[0]) * (p1[0] - p0[0]) +
+                 (p1[2] - p0[2]) * (p1[2] - p0[2]));
+    s_skate_move_sum += (double)dist;
+    s_skate_move_n++;
+    s_skate_scale_hits++;
+    if (!s_skate_scale_logged) {
+        s_skate_scale_logged = 1;
+        fprintf(stderr, "[STEP] skate probe/accel use STEP_SCALE=%.4f "
+                "(gen fmul 0x1CA428 + fadd 0x1CD478; RECOMP_STEP_NO_SKATE=1 disables)\n",
+                s_step_scale);
+    }
+    {
+        DWORD now = GetTickCount();
+        if (s_skate_log_ms == 0)
+            s_skate_log_ms = now;
+        else if (now - s_skate_log_ms >= 2000u && s_skate_move_n > 0) {
+            double secs = (now - s_skate_log_ms) / 1000.0;
+            fprintf(stderr, "[STEP] skate move ~%.1f units/s over %.1fs (%u probe steps)\n",
+                    s_skate_move_sum / secs, secs, s_skate_scale_hits);
+            s_skate_move_sum = 0;
+            s_skate_move_n = 0;
+            s_skate_scale_hits = 0;
+            s_skate_log_ms = now;
+        }
+    }
+}
+
+static void skate_scale_timers(uint32_t self, uint32_t e0, uint32_t c0)
+{
+    float scale = s_step_scale;
+    uint32_t e1, c1;
+    if (guest_range_ok(self + 0xE60u, 4u)) {
+        e1 = MEM32(self + 0xE60u);
+        if (e1 < e0)
+            MEM32(self + 0xE60u) = e0 - (uint32_t)((float)(e0 - e1) * scale + 0.5f);
+    }
+    if (guest_range_ok(self + 0xC58u, 4u)) {
+        c1 = MEM32(self + 0xC58u);
+        if (c1 < c0)
+            MEM32(self + 0xC58u) = c0 - (uint32_t)((float)(c0 - c1) * scale + 0.5f);
+    }
+}
+
+/* Cruise mover: probe length already * STEP_SCALE in gen; log ΔCA4 only. */
+extern void sub_0008C790_gen(void);
+void sub_0008C790(void)
+{
+    uint32_t self = g_ecx;
+    float p0[3];
+    int note = skate_scale_wanted() && guest_range_ok(self + 0xCA4u, 12u);
+    if (note) {
+        p0[0] = MEMF(self + 0xCA4u);
+        p0[1] = MEMF(self + 0xCA8u);
+        p0[2] = MEMF(self + 0xCACu);
+    }
+    sub_0008C790_gen();
+    if (note)
+        skate_note_move(self, p0);
+}
+
+/* Timers only — pos/speed come from gen probe/accel patches. */
+#define SKATE_TIMER_WRAP(name)                                               \
+extern void name##_gen(void);                                                \
+void name(void)                                                              \
+{                                                                            \
+    uint32_t self = g_ecx;                                                   \
+    uint32_t e0 = 0, c0 = 0;                                                 \
+    int do_scale = skate_scale_wanted() && s_skate_scale_depth == 0           \
+                   && guest_range_ok(self, 4u);                              \
+    if (do_scale) {                                                          \
+        if (guest_range_ok(self + 0xE60u, 4u)) e0 = MEM32(self + 0xE60u);    \
+        if (guest_range_ok(self + 0xC58u, 4u)) c0 = MEM32(self + 0xC58u);    \
+        s_skate_scale_depth++;                                               \
+    }                                                                        \
+    name##_gen();                                                            \
+    if (do_scale) {                                                          \
+        skate_scale_timers(self, e0, c0);                                    \
+        s_skate_scale_depth--;                                               \
+    }                                                                        \
+}
+
+/* Special-state pos+=vel — no 0x1CA428 probe; scale ΔCA4 after. */
+#define SKATE_POS_WRAP(name)                                                 \
+extern void name##_gen(void);                                                \
+void name(void)                                                              \
+{                                                                            \
+    uint32_t self = g_ecx;                                                   \
+    float p0[3];                                                             \
+    uint32_t e0 = 0, c0 = 0;                                                 \
+    int do_scale = skate_scale_wanted() && s_skate_scale_depth == 0           \
+                   && guest_range_ok(self + 0xCA4u, 12u);                    \
+    int i;                                                                   \
+    if (do_scale) {                                                          \
+        p0[0] = MEMF(self + 0xCA4u);                                         \
+        p0[1] = MEMF(self + 0xCA8u);                                         \
+        p0[2] = MEMF(self + 0xCACu);                                         \
+        if (guest_range_ok(self + 0xE60u, 4u)) e0 = MEM32(self + 0xE60u);    \
+        if (guest_range_ok(self + 0xC58u, 4u)) c0 = MEM32(self + 0xC58u);    \
+        s_skate_scale_depth++;                                               \
+    }                                                                        \
+    name##_gen();                                                            \
+    if (do_scale) {                                                          \
+        float p1[3];                                                         \
+        p1[0] = MEMF(self + 0xCA4u);                                         \
+        p1[1] = MEMF(self + 0xCA8u);                                         \
+        p1[2] = MEMF(self + 0xCACu);                                         \
+        for (i = 0; i < 3; i++)                                              \
+            MEMF(self + 0xCA4u + (uint32_t)i * 4u) =                         \
+                p0[i] + (p1[i] - p0[i]) * s_step_scale;                      \
+        skate_scale_timers(self, e0, c0);                                    \
+        skate_note_move(self, p0);                                           \
+        s_skate_scale_depth--;                                               \
+    }                                                                        \
+}
+
+SKATE_TIMER_WRAP(sub_0009B240)
+SKATE_TIMER_WRAP(sub_000A1BE0)
+SKATE_TIMER_WRAP(sub_000982B0)
+SKATE_POS_WRAP(sub_00091AC0)
+SKATE_POS_WRAP(sub_00091C30)
+SKATE_POS_WRAP(sub_00091D70)
 
 void sub_0007E360(void)                     /* logo task update (thiscall) */
 {
@@ -3286,14 +3526,18 @@ void sub_001BAF70(void)
  *
  * RECOMP_CAM_ORBIT=0: the original camera. RECOMP_CAM_INVERT_X=1,
  * RECOMP_CAM_INVERT_Y=1: inverted; RECOMP_CAM_SENS (default 1.0): speed.
- * RECOMP_CAM_LOG=1: its state twice a second. */
+ * RECOMP_CAM_DEADZONE (0..0.9, default 0.20): right-stick dead zone before
+ * the orbit camera starts turning. RECOMP_CAM_HOLD (seconds, default 1.0):
+ * how long the orbit view stays after the stick is let go while skating
+ * before easing back; lower = snappier. RECOMP_CAM_LOG=1: its state twice
+ * a second. */
 extern void sub_000A5070_gen(void);
 extern void sub_000A28B0_gen(void);
 int jsrf_camwall_apply(uint32_t cam, int own_line);   /* v312z: jsrf_camwall.c */
 void jsrf_photo_follow_seen(uint32_t cam);            /* v313: jsrf_photo.c */
 extern void (*g_xbox_pad_filter)(int pad, short *rx, short *ry, unsigned char lt);
 
-#define RCAM_DEAD    0.20f
+#define RCAM_DEAD_DEFAULT 0.20f
 #define RCAM_CURVE(x) ((x) * sqrtf(fabsf(x)))
 #define RCAM_YAW     2.6f       /* radians a second at full deflection */
 #define RCAM_PITCH   1.4f
@@ -3307,6 +3551,8 @@ extern void (*g_xbox_pad_filter)(int pad, short *rx, short *ry, unsigned char lt
 static struct {
     int      on, inv_x, inv_y, log;
     float    sens;
+    float    dead;              /* RECOMP_CAM_DEADZONE, default 0.20 */
+    float    hold;              /* RECOMP_CAM_HOLD, default RCAM_HOLD */
     volatile float rx, ry;      /* player 1's right stick, dead zone out */
     volatile int   lt;
     volatile DWORD take_until;  /* the stick is the camera's, not the game's, until then */
@@ -3329,14 +3575,15 @@ static struct {
 
 static void rcam_pad(int pad, short *rx, short *ry, unsigned char lt)
 {
-    float x, y, mag;
+    float x, y, mag, dead;
     (void)pad;                  /* single player only: whichever pad it is */
     x = *rx / 32767.0f; y = *ry / 32767.0f;
     mag = sqrtf(x * x + y * y);
-    if (mag < RCAM_DEAD) {
+    dead = s_rcam.dead;
+    if (mag < dead) {
         x = y = 0.0f;
     } else {
-        float k = ((mag > 1.0f ? 1.0f : mag) - RCAM_DEAD) / (1.0f - RCAM_DEAD) / mag;
+        float k = ((mag > 1.0f ? 1.0f : mag) - dead) / (1.0f - dead) / mag;
         x *= k; y *= k;
     }
     s_rcam.rx = s_rcam.inv_x ? -x : x;
@@ -3351,16 +3598,23 @@ static int rcam_init(void)
         const char *e = getenv("RECOMP_CAM_ORBIT"), *p = getenv("RECOMP_USB_PADS");
         const char *ix = getenv("RECOMP_CAM_INVERT_X"), *iy = getenv("RECOMP_CAM_INVERT_Y");
         const char *se = getenv("RECOMP_CAM_SENS"), *lg = getenv("RECOMP_CAM_LOG");
+        const char *dz = getenv("RECOMP_CAM_DEADZONE"), *ho = getenv("RECOMP_CAM_HOLD");
         int multi = p && atoi(p) > 1;
         s_rcam.on = !(e && e[0] == '0') && !multi;
         s_rcam.inv_x = ix && ix[0] == '1';
         s_rcam.inv_y = iy && iy[0] == '1';
         s_rcam.sens = se ? (float)atof(se) : 1.0f;
         if (!(s_rcam.sens > 0.0f && s_rcam.sens < 20.0f)) s_rcam.sens = 1.0f;
+        s_rcam.dead = dz ? (float)atof(dz) : RCAM_DEAD_DEFAULT;
+        if (!(s_rcam.dead >= 0.0f && s_rcam.dead < 0.9f)) s_rcam.dead = RCAM_DEAD_DEFAULT;
+        s_rcam.hold = ho ? (float)atof(ho) : RCAM_HOLD;
+        if (!(s_rcam.hold >= 0.05f && s_rcam.hold <= 4.0f)) s_rcam.hold = RCAM_HOLD;
         s_rcam.log = lg && lg[0] == '1';
         if (s_rcam.on) g_xbox_pad_filter = rcam_pad;
-        fprintf(stderr, "[CAM] camera on the right stick %s%s (RECOMP_CAM_ORBIT=0: the original)\n",
-                s_rcam.on ? "on" : "off", multi ? " (off in multiplayer)" : "");
+        fprintf(stderr, "[CAM] camera on the right stick %s%s (RECOMP_CAM_ORBIT=0: the original;"
+                " sens %.2f deadzone %.2f hold %.2fs)\n",
+                s_rcam.on ? "on" : "off", multi ? " (off in multiplayer)" : "",
+                s_rcam.sens, s_rcam.dead, s_rcam.hold);
     }
     return s_rcam.on;
 }
@@ -3397,7 +3651,7 @@ static void rcam_apply(uint32_t cam)
     frames = s_rcam.last_frame ? s_rcam.frames - s_rcam.last_frame : 0u;
     if (frames > 6u) frames = 6u;
     s_rcam.last_frame = s_rcam.frames;
-    dt = (float)frames * (1.0f / 60.0f);
+    dt = (float)frames * jsrf_step_dt();   /* tracks RECOMP_LOGIC_HZ / STEP_SCALE */
     mode = MEM32(cam + 0x208);
 
     /* the skater's speed, from the character the camera follows (+0x24) */
@@ -3432,7 +3686,7 @@ static void rcam_apply(uint32_t cam)
     {
         static int was_moving;
         if (moving && !was_moving && s_rcam.rx == 0.0f && s_rcam.ry == 0.0f) {
-            s_rcam.idle = RCAM_HOLD;
+            s_rcam.idle = s_rcam.hold;
             /* v266i: the turn is handed to the game's camera itself (below) */
             s_rcam.commit = s_rcam.yaw != 0.0f;
             s_rcam.setoff_t = 0.6f;     /* v266j: up / down eases back quicker */
@@ -3463,7 +3717,7 @@ static void rcam_apply(uint32_t cam)
         if (s_rcam.was_turning) {
             s_rcam.commit = s_rcam.yaw != 0.0f;
             s_rcam.follow_t = 0.0f;
-            s_rcam.idle = RCAM_HOLD;
+            s_rcam.idle = s_rcam.hold;
         }
         s_rcam.idle += dt;
         if (s_rcam.follow_t > 0.0f) {
@@ -3498,7 +3752,7 @@ static void rcam_apply(uint32_t cam)
             s_rcam.follow_t -= dt;
             if (s_rcam.follow_t < 0.0f) s_rcam.follow_t = 0.0f;
         }
-        if (s_rcam.idle > RCAM_HOLD) {
+        if (s_rcam.idle > s_rcam.hold) {
             /* v266j: just after setting off, up / down in about 0.3 s (e-fold
              * 0.1 s), and the left / right not eased on the frame it is
              * handed over: that frame's easing (7 degrees of 177 in

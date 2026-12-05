@@ -201,6 +201,14 @@ void nv2a_gl_sync_to_guest(uint32_t surf_va);
  * 0 when there is nothing new to show yet. */
 uint32_t nv2a_gl_present(uint32_t surf_va);
 
+/* Temporal blend present while FLIP_STALL waits for the next logic tick.
+ * alpha 0 = previous game frame, 1 = current. Replaces frame-holds so
+ * RECOMP_FPS_CAP (e.g. 120) shows unique interpolated frames at authentic
+ * RECOMP_LOGIC_HZ (60) game speed. */
+void nv2a_gl_interp_tick(float alpha);
+/* Pause interpolation (quit / shader-build holds need direct presents). */
+void nv2a_gl_interp_pause(int on);
+
 /* Frame boundary: per-frame texture validation restarts. */
 void nv2a_gl_end_frame(void);
 void nv2a_gl_idle(uint32_t draws);   /* v241: shaders built ahead on light frames */

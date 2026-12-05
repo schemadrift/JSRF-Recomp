@@ -1207,7 +1207,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     printf("\nStarting game...\n");
     fflush(stdout);
     {
+        extern void jsrf_apply_timestep(void);   /* half-dt when LOGIC_HZ>60 */
         extern void jsrf_apply_language(void);   /* v274 (recomp_manual.c) */
+        jsrf_apply_timestep();
         jsrf_apply_language();
     }
 

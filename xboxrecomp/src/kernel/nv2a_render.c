@@ -3154,10 +3154,28 @@ static void game_unhold(void)
     Sleep(50);                            /* ~30 APU frames: the voices run, the interrupt is taken */
 }
 
+/* Implemented in nv2a_rb_gl.c (GL backend always linked with this file). */
+extern int nv2a_rbgl_interp_tick(float alpha);
+extern void nv2a_rbgl_interp_pause(int on);
+extern uint64_t nv2a_rbgl_interp_presents(void);
+
+void nv2a_gl_interp_tick(float alpha)
+{
+    if (s_state != 1)
+        return;
+    nv2a_rbgl_interp_tick(alpha);
+}
+
+void nv2a_gl_interp_pause(int on)
+{
+    nv2a_rbgl_interp_pause(on);
+}
+
 void nv2a_gl_quit_hold(void)
 {
     if (!xbox_DialogOpen() || !s_last_win || s_state != 1)
         return;
+    nv2a_gl_interp_pause(1);
     xbox_HoldClock(1);
     InterlockedExchange(&g_xbox_game_held, 1);
     fprintf(stderr, "[QUIT] game held\n");
@@ -3168,6 +3186,7 @@ void nv2a_gl_quit_hold(void)
         Sleep(16);
     }
     game_unhold();
+    nv2a_gl_interp_pause(0);
     fprintf(stderr, "[QUIT] game goes on\n");
 }
 
@@ -3248,6 +3267,7 @@ void nv2a_gl_prebuild_hold(void)
             s_rcp_had - s_rcp_next, (double)(TM_NOW() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency());
     if (n) {
         uint64_t sec = (uint64_t)SDL_GetPerformanceFrequency();
+        nv2a_gl_interp_pause(1);
         xbox_HoldClock(1);
         InterlockedExchange(&g_xbox_game_held, 1);
         last = 0;
@@ -3265,6 +3285,7 @@ void nv2a_gl_prebuild_hold(void)
         }
         g_gl_build_msg[0] = 0;
         game_unhold();
+        nv2a_gl_interp_pause(0);
         fprintf(stderr, "[GL] shaders built before the start: %u in %.1f s\n", s_rcp_built,
                 (double)(TM_NOW() - t0) / (double)sec);
     }
