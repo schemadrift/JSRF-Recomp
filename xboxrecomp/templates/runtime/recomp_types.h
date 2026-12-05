@@ -427,6 +427,10 @@ void recomp_trace_esp(const char *name, const char *tag);
 #define MEMF(addr)   (*(volatile float    *)XBOX_PTR(addr))
 #define MEMD(addr)   (*(volatile double   *)XBOX_PTR(addr))
 
+/* JSRF high-Hz step size: gen reads of authored 1/60 (VA 0x1C4548) go through
+ * jsrf_guest_dt() so LOGIC_HZ=120 can use 1/120 without rewriting .rdata bits. */
+float jsrf_guest_dt(void);
+
 /* ================================================================
  * SSE / XMM register state
  *

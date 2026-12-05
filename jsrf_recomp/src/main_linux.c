@@ -766,7 +766,9 @@ static int game_main(void)
     }
     printf("Entry point: 0x%08X\nStarting game...\n", YOUR_GAME_ENTRY_POINT);
     {
+        extern void jsrf_apply_timestep(void);   /* half-dt when LOGIC_HZ>60 */
         extern void jsrf_apply_language(void);   /* v274 (recomp_manual.c) */
+        jsrf_apply_timestep();
         jsrf_apply_language();
     }
     XAPILIB_mainCRTStartup();

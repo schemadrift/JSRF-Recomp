@@ -1199,12 +1199,93 @@ static int skip_intro_on(void)
 }
 
 extern void sub_00024620_gen(void);
+static int guest_range_ok(uint32_t va, uint32_t bytes);   /* below */
+
+/* ── True high-Hz game steps (RECOMP_LOGIC_HZ > 60) ─────────────────────────
+ * JSRF advances one discrete step per flip. Raising LOGIC_HZ alone makes the
+ * sim run fast; the authored per-step dt lives at guest 0x001C4548 (= 1/60).
+ * jsrf_apply_timestep() sets scale=60/Hz and s_step_dt=1/LOGIC_HZ. Gen code
+ * must call jsrf_guest_dt() instead of MEMF(0x1C4548) (tools/patch_step_dt.py);
+ * the .rdata bits stay 1/60. Also patch loc_000636BB idiv guards there.
+ * RECOMP_STEP_SCALE overrides the scale (e.g. 0.5); 1 keeps Xbox dt. */
+static int   s_step_hz = 60;
+static float s_step_dt = 1.0f / 60.0f;
+static float s_step_scale = 1.0f;
+static int   s_step_inited;
+
+float jsrf_step_dt(void)     { return s_step_dt; }
+float jsrf_step_scale(void)  { return s_step_scale; }
+int   jsrf_step_hz(void)     { return s_step_hz; }
+
+/* Gen code calls this instead of MEMF(0x1C4548) (see tools/patch_step_dt.py).
+ * We must NOT rewrite the guest word: some paths compare its bit pattern
+ * (0x3C888889) and integer-divide by values derived from a patched float,
+ * which hard-crashed (0xC0000094) when the .rdata slot was overwritten. */
+float jsrf_guest_dt(void)
+{
+    if (s_step_inited && fabsf(s_step_scale - 1.0f) > 1e-6f)
+        return s_step_dt;
+    if (guest_range_ok(0x001C4548u, 4u))
+        return MEMF(0x001C4548u);
+    return 1.0f / 60.0f;
+}
+
+void jsrf_apply_timestep(void)
+{
+    const char *le = getenv("RECOMP_LOGIC_HZ");
+    const char *ss = getenv("RECOMP_STEP_SCALE");
+    int hz = 60;
+
+    if (s_step_inited)
+        return;
+    s_step_inited = 1;
+    if (le && le[0])
+        hz = atoi(le);
+    if (hz < 0)
+        hz = 60;
+    if (hz == 0) {
+        /* Pacing off: keep authored 60 Hz dt so an uncapped GPU does not
+         * also invent a new step size. */
+        s_step_hz = 60;
+        s_step_dt = 1.0f / 60.0f;
+        s_step_scale = 1.0f;
+        fprintf(stderr, "[STEP] LOGIC_HZ=0 (uncapped flips); guest dt left at 1/60\n");
+        return;
+    }
+    if (hz > 240)
+        hz = 240;
+    s_step_hz = hz;
+    s_step_dt = 1.0f / (float)hz;
+    s_step_scale = 60.0f / (float)hz;
+    if (ss && ss[0]) {
+        float o = (float)atof(ss);
+        if (o > 0.05f && o <= 4.0f) {
+            s_step_scale = o;
+            s_step_dt = (1.0f / 60.0f) * o;
+        }
+    }
+    if (fabsf(s_step_scale - 1.0f) < 1e-6f) {
+        fprintf(stderr, "[STEP] authentic %.8f s/step (LOGIC_HZ=%d)\n",
+                s_step_dt, s_step_hz);
+        return;
+    }
+    fprintf(stderr, "[STEP] dt reads -> %.8f (LOGIC_HZ=%d scale=%.4f; "
+            "0x1C4548 bits left as 1/60; gen uses jsrf_guest_dt)\n",
+            s_step_dt, s_step_hz, s_step_scale);
+}
 
 void sub_00024620(void)                     /* start a fade: (colour, step) cdecl */
 {
     if (logo_skipping) {
         MEM32(g_esp + 4) = 0xFF000000u;     /* black, opaque */
         MEMF(g_esp + 8) = 1.0f;             /* whole way in one frame */
+    } else if (s_step_inited && fabsf(s_step_scale - 1.0f) > 1e-6f
+               && !getenv("RECOMP_STEP_NO_FADE")) {
+        /* Fade step is alpha per flip; at 2x flips use half step.
+         * RECOMP_STEP_NO_FADE=1 skips this (debug). */
+        float step = MEMF(g_esp + 8);
+        if (step > 0.0f && step < 1.0f)
+            MEMF(g_esp + 8) = step * s_step_scale;
     }
     sub_00024620_gen();
 }
@@ -3411,7 +3492,7 @@ static void rcam_apply(uint32_t cam)
     frames = s_rcam.last_frame ? s_rcam.frames - s_rcam.last_frame : 0u;
     if (frames > 6u) frames = 6u;
     s_rcam.last_frame = s_rcam.frames;
-    dt = (float)frames * (1.0f / 60.0f);
+    dt = (float)frames * jsrf_step_dt();   /* tracks RECOMP_LOGIC_HZ / STEP_SCALE */
     mode = MEM32(cam + 0x208);
 
     /* the skater's speed, from the character the camera follows (+0x24) */

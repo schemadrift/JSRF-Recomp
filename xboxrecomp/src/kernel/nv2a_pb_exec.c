@@ -6314,10 +6314,12 @@ static void tex_stage_method(uint32_t method, uint32_t param)
  * as the renderer can exceed 60.
  *
  * RECOMP_LOGIC_HZ=<n>  how often the game may finish a flip (default 60).
- *                      This keeps gameplay at authentic wall-clock speed.
+ *                      Wall-clock wait only — guest step size is separate
+ *                      (jsrf_guest_dt via patch_step_dt.py + jsrf_apply_timestep).
  * RECOMP_FPS_CAP=<n>   display present rate while waiting for the next logic
- *                      tick (default = LOGIC_HZ). Raise this (e.g. 120) for a
- *                      smoother display without speeding the game. 0 = off.
+ *                      tick (default = LOGIC_HZ). Raise above LOGIC_HZ for
+ *                      interpolated presents; set equal (e.g. both 120) for
+ *                      unique game frames each present. 0 = off.
  *
  * When FPS_CAP > LOGIC_HZ the flip captures the frame first, then waits out
  * the logic period while presenting temporal blends of the previous and
@@ -6427,6 +6429,9 @@ static void flip_pace_init(void)
     if (s_logic_hz > 0 && s_fps_cap > s_logic_hz)
         fprintf(stderr, "[GPU] logic %d Hz, present up to %d Hz (RECOMP_LOGIC_HZ / RECOMP_FPS_CAP)\n",
                 s_logic_hz, s_fps_cap);
+    else if (s_logic_hz > 0 && s_fps_cap == s_logic_hz)
+        fprintf(stderr, "[GPU] unique game frames at %d Hz (RECOMP_LOGIC_HZ=RECOMP_FPS_CAP; "
+                "guest step size via jsrf_apply_timestep)\n", s_logic_hz);
     else if (s_logic_hz > 0)
         fprintf(stderr, "[GPU] frame rate capped at %d (RECOMP_FPS_CAP)\n", s_logic_hz);
     else
@@ -7149,20 +7154,28 @@ static void exec_method_body(uint32_t subch, uint32_t method, uint32_t param)
             flip_pace();
         flip_interval_note();
         {
-            static uint64_t last_log, last_interp;
+            static uint64_t last_log, last_interp, last_flips;
             static LARGE_INTEGER freq;
             LARGE_INTEGER now;
             if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
             QueryPerformanceCounter(&now);
-            if (!last_log) last_log = (uint64_t)now.QuadPart;
+            if (!last_log) {
+                last_log = (uint64_t)now.QuadPart;
+                last_flips = s_gpu.flips;
+            }
             if (freq.QuadPart && (uint64_t)now.QuadPart - last_log >= (uint64_t)freq.QuadPart * 2) {
                 uint64_t r = s_interp_ticks - last_interp;
+                uint64_t flips = s_gpu.flips - last_flips;
                 if (s_fps_cap > s_logic_hz && s_logic_hz > 0)
                     fprintf(stderr, "[GPU] logic ~%d Hz, interp presents %llu in 2 s (~%.0f present/s)\n",
                             s_logic_hz, (unsigned long long)r,
                             (double)r / 2.0);
+                else if (s_logic_hz > 0 && s_fps_cap == s_logic_hz)
+                    fprintf(stderr, "[GPU] unique frames %llu in 2 s (~%.0f logic/s = present/s)\n",
+                            (unsigned long long)flips, (double)flips / 2.0);
                 last_log = (uint64_t)now.QuadPart;
                 last_interp = s_interp_ticks;
+                last_flips = s_gpu.flips;
             }
         }
 
