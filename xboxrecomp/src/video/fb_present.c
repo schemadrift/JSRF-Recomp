@@ -340,7 +340,8 @@ static volatile unsigned char s_key_down[256];
  * read once a second by the window thread; a torn read shows one stale
  * number for a second, which nobody can tell apart from a real one. */
 static wchar_t       s_title[48] = L"Xbox Recomp";
-static volatile LONG s_flips;
+static volatile LONG s_flips;       /* game logic flips */
+static volatile LONG s_presents;    /* window swaps (incl. interp) */
 static volatile LONG s_frame_draws;
 
 void xbox_FramebufferWindowSetTitle(const uint16_t *name, int max_chars)
@@ -356,6 +357,11 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
 {
     InterlockedIncrement(&s_flips);
     InterlockedExchange(&s_frame_draws, (LONG)draws);
+}
+
+void xbox_FramebufferWindowNotePresent(void)
+{
+    InterlockedIncrement(&s_presents);
 }
 
 /* v201b: while the free camera flies, the game sees no keys (WASD, Shift
@@ -808,18 +814,30 @@ static DWORD WINAPI fb_thread(LPVOID unused)
         }
         {
             static DWORD t0;
-            static LONG f0;
+            static LONG f0, p0;
             DWORD now = GetTickCount();
             if (now - t0 >= (s_title_extra[0] || s_title_mission[0] ? 250u : 1000u)) {
-                LONG f = s_flips;
+                LONG f = s_flips, p = s_presents;
+                double dt = t0 ? (now - t0) / 1000.0 : 0.0;
+                double logic = (dt > 0.0) ? (f - f0) / dt : 0.0;
+                double present = (dt > 0.0) ? (p - p0) / dt : 0.0;
                 wchar_t tb[256];
-                _snwprintf(tb, 255, L"%ls | FPS: %.1f | draws: %ld%hs%hs%hs%hs", s_title,
-                           t0 ? (f - f0) * 1000.0 / (now - t0) : 0.0,
-                           (long)s_frame_draws, s_title_extra[0] ? " | " : "",
-                           s_title_extra, s_title_mission[0] ? " | " : "", s_title_mission);
+                /* Lead with present/s — that is what high-refresh feel is.
+                 * Old "FPS" was logic flips only, so 120 Hz present looked like 60. */
+                if (present > logic + 5.0)
+                    _snwprintf(tb, 255,
+                               L"%ls | %.0f present/s | %.0f logic/s | draws: %ld%hs%hs%hs%hs",
+                               s_title, present, logic, (long)s_frame_draws,
+                               s_title_extra[0] ? " | " : "", s_title_extra,
+                               s_title_mission[0] ? " | " : "", s_title_mission);
+                else
+                    _snwprintf(tb, 255, L"%ls | FPS: %.1f | draws: %ld%hs%hs%hs%hs",
+                               s_title, logic, (long)s_frame_draws,
+                               s_title_extra[0] ? " | " : "", s_title_extra,
+                               s_title_mission[0] ? " | " : "", s_title_mission);
                 tb[255] = 0;
                 SetWindowTextW(hwnd, tb);
-                t0 = now; f0 = f;
+                t0 = now; f0 = f; p0 = p;
             }
         }
     }
@@ -875,7 +893,7 @@ static volatile int s_fb_running;
 static volatile int s_gl_owned;
 static char s_title_extra[96];
 static char s_title[48] = "Jet Set Radio Future";
-static volatile long s_flips, s_frame_draws;
+static volatile long s_flips, s_presents, s_frame_draws;
 static volatile unsigned char s_key_down[256];
 static volatile int s_key_mask, s_mouse_cap, s_wheel;
 static int s_fullscreen;
@@ -1064,6 +1082,10 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
 {
     __atomic_add_fetch(&s_flips, 1, __ATOMIC_RELAXED);
     s_frame_draws = (long)draws;
+}
+void xbox_FramebufferWindowNotePresent(void)
+{
+    __atomic_add_fetch(&s_presents, 1, __ATOMIC_RELAXED);
 }
 
 int xbox_FramebufferKeyDown(int vk)
@@ -1266,16 +1288,27 @@ void xbox_FramebufferWindowPump(void)
         }
     }
     {
+        static long p0;
         uint64_t now = ms_now();
-        if (!t0) { t0 = now; f0 = s_flips; }
+        if (!t0) { t0 = now; f0 = s_flips; p0 = s_presents; }
         if (now - t0 >= (s_title_extra[0] || s_title_mission[0] ? 250u : 1000u)) {
             char tb[256];
-            double fps = (double)(s_flips - f0) * 1000.0 / (double)(now - t0);
-            snprintf(tb, sizeof tb, "%s | FPS: %.1f | draws: %ld%s%s%s%s", s_title, fps,
-                     (long)s_frame_draws, s_title_extra[0] ? " | " : "", s_title_extra,
-                     s_title_mission[0] ? " | " : "", s_title_mission);
+            double dt = (double)(now - t0) / 1000.0;
+            double logic = dt > 0.0 ? (double)(s_flips - f0) / dt : 0.0;
+            double present = dt > 0.0 ? (double)(s_presents - p0) / dt : 0.0;
+            if (present > logic + 5.0)
+                snprintf(tb, sizeof tb,
+                         "%s | %.0f present/s | %.0f logic/s | draws: %ld%s%s%s%s",
+                         s_title, present, logic, (long)s_frame_draws,
+                         s_title_extra[0] ? " | " : "", s_title_extra,
+                         s_title_mission[0] ? " | " : "", s_title_mission);
+            else
+                snprintf(tb, sizeof tb, "%s | FPS: %.1f | draws: %ld%s%s%s%s",
+                         s_title, logic, (long)s_frame_draws,
+                         s_title_extra[0] ? " | " : "", s_title_extra,
+                         s_title_mission[0] ? " | " : "", s_title_mission);
             SDL_SetWindowTitle(s_sw, tb);
-            t0 = now; f0 = s_flips;
+            t0 = now; f0 = s_flips; p0 = s_presents;
         }
     }
 }

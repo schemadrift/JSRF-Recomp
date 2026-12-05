@@ -66,9 +66,11 @@ int xbox_FramebufferKeyDown(int vk);
 void xbox_FramebufferWindowStart(void);
 void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
 int  xbox_FramebufferDumpBmp(const char *path);
-/* Title bar: "<XBE title> | FPS: n | draws: n". The name is the certificate's
- * UTF-16 title (40 chars max); the stats come from each flip. */
+/* Title bar: "<XBE title> | present/s | logic/s | draws". Name is the
+ * certificate's UTF-16 title (40 chars max). FrameStats = game flips (logic);
+ * NotePresent = every window swap (incl. interpolated presents). */
 void xbox_FramebufferWindowSetTitle(const uint16_t *name, int max_chars);
 void xbox_FramebufferWindowFrameStats(uint32_t draws);
+void xbox_FramebufferWindowNotePresent(void);
 
 #endif /* BURNOUT3_VIDEO_PLAYER_H */

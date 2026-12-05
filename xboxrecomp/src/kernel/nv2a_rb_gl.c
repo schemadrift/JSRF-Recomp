@@ -1148,6 +1148,8 @@ static struct {
     uint64_t last_qpc, iv_max_us, iv_over20, iv_over34;
 } s_gwt;
 
+extern void xbox_FramebufferWindowNotePresent(void);
+
 static void gw_timing_swap(void)
 {
     uint64_t now = SDL_GetPerformanceCounter(), fq = SDL_GetPerformanceFrequency();
@@ -1175,6 +1177,7 @@ static void gw_timing_swap(void)
     if (s_gwt.f[i]) glDeleteSync(s_gwt.f[i]);
     s_gwt.f[i] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     s_gwt.frames++;
+    xbox_FramebufferWindowNotePresent();   /* title-bar present/s (vs logic flips) */
 }
 
 /* v101: when the GPU actually gets to each present. A timestamp query goes
