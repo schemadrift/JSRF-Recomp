@@ -1290,6 +1290,116 @@ void sub_00024620(void)                     /* start a fade: (colour, step) cdec
     sub_00024620_gen();
 }
 
+/* ── Frame-unit skate motion at LOGIC_HZ>60 ────────────────────────────────
+ * Guest_dt covers second-based MEMF(0x1C4548) paths, but the skater integrates
+ * as pos+=vel / CD4+=const once per flip with no *dt. At 120 logic Hz that is
+ * still 2× wall-clock speed unless we scale per-flip deltas by STEP_SCALE.
+ * RECOMP_STEP_NO_SKATE=1 disables (debug). Nesting is guarded. */
+static int s_skate_scale_depth;
+static int s_skate_scale_logged;
+static unsigned s_skate_scale_hits;
+static double  s_skate_move_sum;
+static unsigned s_skate_move_n;
+static DWORD   s_skate_log_ms;
+
+static int skate_scale_wanted(void)
+{
+    static int no_skate = -1;
+    if (no_skate < 0)
+        no_skate = getenv("RECOMP_STEP_NO_SKATE") && getenv("RECOMP_STEP_NO_SKATE")[0] == '1';
+    return s_step_inited && !no_skate && fabsf(s_step_scale - 1.0f) > 1e-6f;
+}
+
+static void skate_scale_after(uint32_t self, const float *p0, float s0,
+                              uint32_t e0, uint32_t c0)
+{
+    float scale = s_step_scale;
+    float p1[3], s1, dist;
+    uint32_t e1, c1;
+    int i;
+
+    if (!guest_range_ok(self + 0xCA4u, 12u) || !guest_range_ok(self + 0xCD4u, 4u))
+        return;
+    p1[0] = MEMF(self + 0xCA4u);
+    p1[1] = MEMF(self + 0xCA8u);
+    p1[2] = MEMF(self + 0xCACu);
+    s1 = MEMF(self + 0xCD4u);
+    for (i = 0; i < 3; i++)
+        MEMF(self + 0xCA4u + (uint32_t)i * 4u) = p0[i] + (p1[i] - p0[i]) * scale;
+    MEMF(self + 0xCD4u) = s0 + (s1 - s0) * scale;
+
+    /* Integer frame countdowns (boost / state timers) also tick per flip. */
+    if (guest_range_ok(self + 0xE60u, 4u)) {
+        e1 = MEM32(self + 0xE60u);
+        if (e1 < e0)
+            MEM32(self + 0xE60u) = e0 - (uint32_t)((float)(e0 - e1) * scale + 0.5f);
+    }
+    if (guest_range_ok(self + 0xC58u, 4u)) {
+        c1 = MEM32(self + 0xC58u);
+        if (c1 < c0)
+            MEM32(self + 0xC58u) = c0 - (uint32_t)((float)(c0 - c1) * scale + 0.5f);
+    }
+
+    dist = sqrtf((p1[0] - p0[0]) * (p1[0] - p0[0]) +
+                 (p1[2] - p0[2]) * (p1[2] - p0[2]));
+    s_skate_move_sum += (double)(dist * scale);
+    s_skate_move_n++;
+    s_skate_scale_hits++;
+    if (!s_skate_scale_logged) {
+        s_skate_scale_logged = 1;
+        fprintf(stderr, "[STEP] skate frame-unit scale=%.4f on character updates "
+                "(pos/speed/boost timers; RECOMP_STEP_NO_SKATE=1 disables)\n",
+                scale);
+    }
+    {
+        DWORD now = GetTickCount();
+        if (s_skate_log_ms == 0)
+            s_skate_log_ms = now;
+        else if (now - s_skate_log_ms >= 2000u && s_skate_move_n > 0) {
+            double secs = (now - s_skate_log_ms) / 1000.0;
+            fprintf(stderr, "[STEP] skate move ~%.1f units/s over %.1fs (%u scaled updates)\n",
+                    s_skate_move_sum / secs, secs, s_skate_scale_hits);
+            s_skate_move_sum = 0;
+            s_skate_move_n = 0;
+            s_skate_scale_hits = 0;
+            s_skate_log_ms = now;
+        }
+    }
+}
+
+#define SKATE_SCALE_WRAP(name)                                               \
+extern void name##_gen(void);                                                \
+void name(void)                                                              \
+{                                                                            \
+    uint32_t self = g_ecx;                                                   \
+    float p0[3], s0;                                                         \
+    uint32_t e0 = 0, c0 = 0;                                                 \
+    int do_scale = skate_scale_wanted() && s_skate_scale_depth == 0           \
+                   && guest_range_ok(self + 0xCA4u, 12u)                     \
+                   && guest_range_ok(self + 0xCD4u, 4u);                     \
+    if (do_scale) {                                                          \
+        p0[0] = MEMF(self + 0xCA4u);                                         \
+        p0[1] = MEMF(self + 0xCA8u);                                         \
+        p0[2] = MEMF(self + 0xCACu);                                         \
+        s0 = MEMF(self + 0xCD4u);                                            \
+        if (guest_range_ok(self + 0xE60u, 4u)) e0 = MEM32(self + 0xE60u);    \
+        if (guest_range_ok(self + 0xC58u, 4u)) c0 = MEM32(self + 0xC58u);    \
+        s_skate_scale_depth++;                                               \
+    }                                                                        \
+    name##_gen();                                                            \
+    if (do_scale) {                                                          \
+        skate_scale_after(self, p0, s0, e0, c0);                             \
+        s_skate_scale_depth--;                                               \
+    }                                                                        \
+}
+
+SKATE_SCALE_WRAP(sub_0009B240)   /* main character update thunk */
+SKATE_SCALE_WRAP(sub_000A1BE0)   /* alternate character update thunk */
+SKATE_SCALE_WRAP(sub_000982B0)   /* collision-resolved position path */
+SKATE_SCALE_WRAP(sub_00091AC0)   /* special-state pos += vel */
+SKATE_SCALE_WRAP(sub_00091C30)
+SKATE_SCALE_WRAP(sub_00091D70)
+
 void sub_0007E360(void)                     /* logo task update (thiscall) */
 {
     uint32_t self = g_ecx;
