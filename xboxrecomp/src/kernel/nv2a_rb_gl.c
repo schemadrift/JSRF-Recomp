@@ -1540,8 +1540,26 @@ static struct {
     GLuint rb, fbo;
     int w, h, tearing, vsync;
     UINT scflags;
+    UINT present_count0;                /* DXGI GetLastPresentCount baseline */
+    int present_count_init;
     dxo_t open; dxc_t close; dxr_t reg; dxu_t unreg; dxl_t lock, unlock;
 } s_dx;
+
+/* DXGI-reported presents since init (what RTSS/CapFrameX hook). */
+UINT nv2a_dxgi_present_count(void)
+{
+    UINT n = 0;
+    if (s_dx.state != 1 || !s_dx.sc)
+        return 0;
+    if (FAILED(IDXGISwapChain_GetLastPresentCount((IDXGISwapChain *)s_dx.sc, &n)))
+        return 0;
+    if (!s_dx.present_count_init) {
+        s_dx.present_count0 = n;
+        s_dx.present_count_init = 1;
+        return 0;
+    }
+    return n - s_dx.present_count0;
+}
 
 static void dxp_drop_tex(void)
 {

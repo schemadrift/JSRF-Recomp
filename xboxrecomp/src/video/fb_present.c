@@ -815,19 +815,25 @@ static DWORD WINAPI fb_thread(LPVOID unused)
         {
             static DWORD t0;
             static LONG f0, p0;
+            static UINT dx0;
             DWORD now = GetTickCount();
+            /* DXGI's own present counter — same API RTSS/CapFrameX hook. */
+            extern unsigned nv2a_dxgi_present_count(void);
             if (now - t0 >= (s_title_extra[0] || s_title_mission[0] ? 250u : 1000u)) {
                 LONG f = s_flips, p = s_presents;
+                UINT dx = nv2a_dxgi_present_count();
                 double dt = t0 ? (now - t0) / 1000.0 : 0.0;
                 double logic = (dt > 0.0) ? (f - f0) / dt : 0.0;
                 double present = (dt > 0.0) ? (p - p0) / dt : 0.0;
+                double dxps = (dt > 0.0 && dx >= dx0) ? (dx - dx0) / dt : 0.0;
                 wchar_t tb[256];
                 /* Lead with present/s — that is what high-refresh feel is.
-                 * Old "FPS" was logic flips only, so 120 Hz present looked like 60. */
+                 * Old "FPS" was logic flips only, so 120 Hz present looked like 60.
+                 * Tools that show ~60 are usually reading logic/base, not DXGI presents. */
                 if (present > logic + 5.0)
                     _snwprintf(tb, 255,
-                               L"%ls | %.0f present/s | %.0f logic/s | draws: %ld%hs%hs%hs%hs",
-                               s_title, present, logic, (long)s_frame_draws,
+                               L"%ls | %.0f present/s (dxgi %.0f) | %.0f logic/s | draws: %ld%hs%hs%hs%hs",
+                               s_title, present, dxps, logic, (long)s_frame_draws,
                                s_title_extra[0] ? " | " : "", s_title_extra,
                                s_title_mission[0] ? " | " : "", s_title_mission);
                 else
@@ -837,7 +843,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
                                s_title_mission[0] ? " | " : "", s_title_mission);
                 tb[255] = 0;
                 SetWindowTextW(hwnd, tb);
-                t0 = now; f0 = f; p0 = p;
+                t0 = now; f0 = f; p0 = p; dx0 = dx;
             }
         }
     }
