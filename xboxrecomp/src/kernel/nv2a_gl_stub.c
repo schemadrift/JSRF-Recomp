@@ -41,7 +41,8 @@ void nv2a_gl_draw_mapped(const NvGlState *st, const uint32_t *idx, uint32_t n_id
 void nv2a_gl_unmap_vertices(void) {}
 void nv2a_gl_times(uint64_t t[4], uint64_t *freq) { t[0] = t[1] = t[2] = t[3] = 0; *freq = 0; }
 uint32_t nv2a_gl_present(uint32_t surf_va) { return surf_va; }
-void nv2a_gl_reshow(void) {}
+void nv2a_gl_interp_tick(float alpha) { (void)alpha; }
+void nv2a_gl_interp_pause(int on) { (void)on; }
 void nv2a_gl_quit_hold(void) {}
 void nv2a_gl_prebuild_hold(void) {}
 float nv2a_gl_probe_z(int i) { (void)i; return -1.0f; }

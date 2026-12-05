@@ -1307,6 +1307,196 @@ void rb_window_stats(uint64_t *frames, double *behind_avg, uint64_t *behind_max,
     s_gwt.iv_max_us = s_gwt.iv_over20 = s_gwt.iv_over34 = 0;
 }
 
+/* ── Frame interpolation (RECOMP_FPS_CAP > RECOMP_LOGIC_HZ) ─────────────────
+ * Holds of the same image look like 60 Hz and raced the async GL present
+ * queue (weird animation). Instead: one-frame display latency, blend the
+ * previous and current game frames across the logic period at the present
+ * rate so motion is unique at e.g. 120 Hz while logic stays at 60. */
+static const char *FI_FS =
+"#version 330 core\n"
+"uniform sampler2D u_a;\n"
+"uniform sampler2D u_b;\n"
+"uniform float u_alpha;\n"
+"in vec2 v_uv;\n"
+"out vec4 o_col;\n"
+"void main() {\n"
+"  o_col = mix(texture(u_a, v_uv), texture(u_b, v_uv), clamp(u_alpha, 0.0, 1.0));\n"
+"}\n";
+
+static struct {
+    int inited, on, paused, tick_active, have_last;
+    int w, h, idx, n;
+    GLuint tex[2], fbo[2];
+    GLuint prog, vao, samp;
+    GLint l_a, l_b, l_alpha;
+    float alpha;
+    RbFrame last;
+    uint64_t presents;
+} s_fi;
+
+static void fi_init_from_env(void)
+{
+    const char *fe, *le;
+    int fps, logic;
+    if (s_fi.inited)
+        return;
+    s_fi.inited = 1;
+    fe = getenv("RECOMP_FPS_CAP");
+    le = getenv("RECOMP_LOGIC_HZ");
+    fps = fe ? atoi(fe) : 60;
+    if (fps < 0) fps = 60;
+    if (le && le[0]) {
+        logic = atoi(le);
+        if (logic < 0) logic = 60;
+    } else if (fps > 60)
+        logic = 60;
+    else
+        logic = fps;
+    s_fi.on = (logic > 0 && fps > logic);
+    if (s_fi.on)
+        fprintf(stderr, "[GL] frame interpolation %d Hz logic -> %d Hz present "
+                "(one-frame latency blend; not frame-holds)\n", logic, fps);
+}
+
+static int fi_ensure_prog(void)
+{
+    if (s_fi.prog)
+        return 1;
+    glGenVertexArrays(1, &s_fi.vao);
+    glGenSamplers(1, &s_fi.samp);
+    glSamplerParameteri(s_fi.samp, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glSamplerParameteri(s_fi.samp, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glSamplerParameteri(s_fi.samp, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glSamplerParameteri(s_fi.samp, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    s_fi.prog = aa_link(compile(GL_VERTEX_SHADER, FXAA_VS),
+                        compile(GL_FRAGMENT_SHADER, FI_FS));
+    if (!s_fi.prog) {
+        fprintf(stderr, "[GL] frame-interp shader failed; falling back to logic rate only\n");
+        s_fi.on = 0;
+        return 0;
+    }
+    s_fi.l_a = glGetUniformLocation(s_fi.prog, "u_a");
+    s_fi.l_b = glGetUniformLocation(s_fi.prog, "u_b");
+    s_fi.l_alpha = glGetUniformLocation(s_fi.prog, "u_alpha");
+    return 1;
+}
+
+static void fi_capture(const RbFrame *f)
+{
+    GLuint fx, src;
+    if (!f || f->w <= 0 || f->h <= 0 || !fi_ensure_prog())
+        return;
+    fx = rb_present_aa(f->tex, f->resolve ? f->resolve : f->fbo, f->w, f->h);
+    src = fx ? fx : (f->resolve ? f->resolve : f->fbo);
+    if (f->w != s_fi.w || f->h != s_fi.h) {
+        aa_target(&s_fi.tex[0], &s_fi.fbo[0], GL_RGBA8, GL_RGBA, f->w, f->h);
+        aa_target(&s_fi.tex[1], &s_fi.fbo[1], GL_RGBA8, GL_RGBA, f->w, f->h);
+        s_fi.w = f->w;
+        s_fi.h = f->h;
+        s_fi.n = 0;
+        s_fi.idx = 0;
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, src);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_fi.fbo[s_fi.idx]);
+    glBlitFramebuffer(0, 0, f->w, f->h, 0, 0, f->w, f->h,
+                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    s_fi.idx ^= 1;
+    if (s_fi.n < 2)
+        s_fi.n++;
+    s_fi.last = *f;
+    s_fi.have_last = 1;
+    rb_bindings_lost();
+}
+
+/* Draw blend(prev, curr, alpha) into an already-bound DRAW framebuffer at
+ * dx,dy,dw,dh. prev/curr are s_fi hist textures. */
+static void fi_draw_blend(int dx, int dy, int dw, int dh, int flip_y)
+{
+    int curr = s_fi.idx ^ 1;
+    int prev = s_fi.idx;
+    GLuint ta = (s_fi.n < 2) ? s_fi.tex[curr] : s_fi.tex[prev];
+    GLuint tb = s_fi.tex[curr];
+    float a = (s_fi.n < 2) ? 1.0f : s_fi.alpha;
+    GLint vp[4], prog, vao, unit, tex0, tex1, samp0, samp1, dfbo;
+    GLboolean cm[4], dm;
+    static const GLenum caps[6] = {
+        GL_DEPTH_TEST, GL_BLEND, GL_CULL_FACE, GL_STENCIL_TEST,
+        GL_SCISSOR_TEST, GL_POLYGON_OFFSET_FILL
+    };
+    GLboolean en[6];
+    int i;
+
+    glGetIntegerv(GL_VIEWPORT, vp);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfbo);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex0);
+    glGetIntegerv(GL_SAMPLER_BINDING, &samp0);
+    glActiveTexture(GL_TEXTURE1);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex1);
+    glGetIntegerv(GL_SAMPLER_BINDING, &samp1);
+    glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &dm);
+    for (i = 0; i < 6; i++) {
+        en[i] = glIsEnabled(caps[i]);
+        if (en[i]) glDisable(caps[i]);
+    }
+    glViewport(dx, dy, dw, dh);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_FALSE);
+    glBindVertexArray(s_fi.vao);
+    glUseProgram(s_fi.prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, ta);
+    glBindSampler(0, s_fi.samp);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, tb);
+    glBindSampler(1, s_fi.samp);
+    glUniform1i(s_fi.l_a, 0);
+    glUniform1i(s_fi.l_b, 1);
+    glUniform1f(s_fi.l_alpha, a);
+    /* FXAA_VS writes v_uv = p with y up; DXGI wants y flipped via blit before.
+     * Hist textures are stored GL-upright (same as AA output). For DXGI the
+     * caller flips with blit coords; for WGL/SDL default FB, y is bottom-up
+     * already matching hist. flip_y unused for shader path (hist orientation
+     * matches the AA/resolve sources used by the normal blit path). */
+    (void)flip_y;
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindSampler(1, (GLuint)samp1);
+    glBindSampler(0, (GLuint)samp0);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)tex1);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)tex0);
+    glActiveTexture((GLenum)unit);
+    glBindVertexArray((GLuint)vao);
+    glUseProgram((GLuint)prog);
+    glColorMask(cm[0], cm[1], cm[2], cm[3]);
+    glDepthMask(dm);
+    glViewport(vp[0], vp[1], vp[2], vp[3]);
+    for (i = 0; i < 6; i++)
+        if (en[i]) glEnable(caps[i]);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)dfbo);
+}
+
+static void fi_capture_cb(void *arg)
+{
+    fi_capture((const RbFrame *)arg);
+}
+
+void nv2a_rbgl_interp_pause(int on)
+{
+    s_fi.paused = on ? 1 : 0;
+}
+
+int nv2a_rbgl_interp_active(void)
+{
+    fi_init_from_env();
+    return s_fi.on && !s_fi.paused;
+}
+
 #if defined(_WIN32)
 /* v108: presenting through a DXGI flip-model swap chain. GL still renders;
  * the finished frame is blitted into a D3D11 texture shared with GL
@@ -1502,20 +1692,39 @@ static int dxp_present(const RbFrame *f, HWND hwnd, int cw, int ch, int dx, int 
     }
     if (!s_dx.lock(s_dx.hdev, 1, &s_dx.hobj))
         return 1;
-    {
-        GLuint fx = rb_present_aa(f->tex, f->resolve ? f->resolve : f->fbo, f->w, f->h);   /* v238 */
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_dx.fbo);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, fx ? fx
-                         : f->resolve ? f->resolve : f->fbo);
-    }
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glViewport(0, 0, cw, ch);
     rbg_bar_color(f->w, f->h);   /* v213 */
-    glClear(GL_COLOR_BUFFER_BIT);
-    /* D3D's row 0 is the top: flip vertically on the way in */
-    glBlitFramebuffer(0, 0, f->w, f->h, dx, dy + dh, dx + dw, dy,
-                      GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    if (s_fi.tick_active && s_fi.n > 0 && s_fi.prog) {
+        /* Blend into hist-sized scratch (upright), then flip-blit into DXGI. */
+        static GLuint out_tex, out_fbo;
+        static int out_w, out_h;
+        if (s_fi.w != out_w || s_fi.h != out_h) {
+            aa_target(&out_tex, &out_fbo, GL_RGBA8, GL_RGBA, s_fi.w, s_fi.h);
+            out_w = s_fi.w;
+            out_h = s_fi.h;
+        }
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, out_fbo);
+        glViewport(0, 0, s_fi.w, s_fi.h);
+        glClear(GL_COLOR_BUFFER_BIT);
+        fi_draw_blend(0, 0, s_fi.w, s_fi.h, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_dx.fbo);
+        glViewport(0, 0, cw, ch);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, out_fbo);
+        glBlitFramebuffer(0, 0, s_fi.w, s_fi.h, dx, dy + dh, dx + dw, dy,
+                          GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    } else {
+        GLuint fx = rb_present_aa(f->tex, f->resolve ? f->resolve : f->fbo, f->w, f->h);   /* v238 */
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_dx.fbo);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fx ? fx
+                         : f->resolve ? f->resolve : f->fbo);
+        /* D3D's row 0 is the top: flip vertically on the way in */
+        glBlitFramebuffer(0, 0, f->w, f->h, dx, dy + dh, dx + dw, dy,
+                          GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    }
     rbg_row_fill(f->rowk, f->w, f->h, dx, dy + dh, dw, dy);   /* v217b */
     if (s_rb_overlay) s_rb_overlay(cw, ch, 1);   /* v250: D3D's row 0 is the top */
     gq_mark();
@@ -1530,6 +1739,8 @@ static int dxp_present(const RbFrame *f, HWND hwnd, int cw, int ch, int dx, int 
     glEnable(GL_SCISSOR_TEST);
     rb_bindings_lost();
     rb_fixed_lost();
+    if (s_fi.tick_active)
+        s_fi.presents++;
     return 1;
 }
 
@@ -1663,19 +1874,21 @@ static int gl_window_present_impl(const RbFrame *f)
         s_gw.make(s_gw.own_hdc, s_gw.ctx);
         return 0;
     }
-    {
-        GLuint fx = rb_present_aa(f->tex, f->resolve ? f->resolve : f->fbo, f->w, f->h);   /* v238 */
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, fx ? fx
-                         : f->resolve ? f->resolve : f->fbo);
-    }
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glViewport(0, 0, cw, ch);
     rbg_bar_color(f->w, f->h);   /* v213 */
     glClear(GL_COLOR_BUFFER_BIT);
-    glBlitFramebuffer(0, 0, f->w, f->h, dx, dy, dx + dw, dy + dh,
-                      GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    if (s_fi.tick_active && s_fi.n > 0 && s_fi.prog) {
+        fi_draw_blend(dx, dy, dw, dh, 0);
+    } else {
+        GLuint fx = rb_present_aa(f->tex, f->resolve ? f->resolve : f->fbo, f->w, f->h);   /* v238 */
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fx ? fx
+                         : f->resolve ? f->resolve : f->fbo);
+        glBlitFramebuffer(0, 0, f->w, f->h, dx, dy, dx + dw, dy + dh,
+                          GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    }
     rbg_row_fill(f->rowk, f->w, f->h, dx, dy, dw, dy + dh);   /* v217b */
     if (s_rb_overlay) s_rb_overlay(cw, ch, 0);   /* v250 */
     gq_mark();
@@ -1686,6 +1899,8 @@ static int gl_window_present_impl(const RbFrame *f)
     glEnable(GL_SCISSOR_TEST);
     rb_bindings_lost();
     rb_fixed_lost();
+    if (s_fi.tick_active)
+        s_fi.presents++;
     return 1;
 }
 
@@ -1713,19 +1928,21 @@ static void gw_present_gl(void *arg)
         s_gw.make(s_gw.own_hdc, s_gw.ctx);
         return;
     }
-    {
-        GLuint fx = rb_present_aa(f->tex, f->resolve ? f->resolve : f->fbo, f->w, f->h);   /* v238 */
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, fx ? fx
-                         : f->resolve ? f->resolve : f->fbo);
-    }
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glViewport(0, 0, cw, ch);
     rbg_bar_color(f->w, f->h);   /* v213 */
     glClear(GL_COLOR_BUFFER_BIT);
-    glBlitFramebuffer(0, 0, f->w, f->h, dx, dy, dx + dw, dy + dh,
-                      GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    if (s_fi.tick_active && s_fi.n > 0 && s_fi.prog) {
+        fi_draw_blend(dx, dy, dw, dh, 0);
+    } else {
+        GLuint fx = rb_present_aa(f->tex, f->resolve ? f->resolve : f->fbo, f->w, f->h);   /* v238 */
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fx ? fx
+                         : f->resolve ? f->resolve : f->fbo);
+        glBlitFramebuffer(0, 0, f->w, f->h, dx, dy, dx + dw, dy + dh,
+                          GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    }
     rbg_row_fill(f->rowk, f->w, f->h, dx, dy, dw, dy + dh);   /* v224 */
     if (s_rb_overlay) s_rb_overlay(cw, ch, 0);   /* v250 */
     s_gw.swap(s_gw.hdc);
@@ -1738,6 +1955,8 @@ static void gw_present_gl(void *arg)
     gw_timing_swap();
     s_gw.make(s_gw.own_hdc, s_gw.ctx);
     glEnable(GL_SCISSOR_TEST);
+    if (s_fi.tick_active)
+        s_fi.presents++;
 }
 typedef struct { const RbFrame *f; int r; } GwSync;
 static void gw_present_sync(void *arg)
@@ -1745,14 +1964,18 @@ static void gw_present_sync(void *arg)
     GwSync *a = (GwSync *)arg;
     a->r = gl_window_present_impl(a->f);
 }
-int rb_window_present(const RbFrame *fr)
+static int rb_window_present_raw(const RbFrame *fr)
 {
-#ifdef XBOXRECOMP_HAVE_VK
-    if (s_rbg_vkr)
-        return rbg_vk_window_present(fr);
-#endif
     if (s_gt_on && t_gt_mode == 1) {
         if (s_gw.state == 1) {
+            /* Interp ticks must be synchronous: async re-presents piled up
+             * and raced (weird animation). Game flips stay async. */
+            if (s_fi.tick_active) {
+                GwSync a;
+                a.f = fr; a.r = 0;
+                gt_call_sync(gw_present_sync, &a);
+                return a.r;
+            }
             GwFrame f;
             f.fr = *fr;
             f.queued = TM_NOW();
@@ -1762,7 +1985,6 @@ int rb_window_present(const RbFrame *fr)
             return 1;
         }
         {
-            /* setting up (or not possible): all of it there, waited for */
             GwSync a;
             a.f = fr; a.r = 0;
             gt_call_sync(gw_present_sync, &a);
@@ -1770,6 +1992,51 @@ int rb_window_present(const RbFrame *fr)
         }
     }
     return gl_window_present_impl(fr);
+}
+int rb_window_present(const RbFrame *fr)
+{
+#ifdef XBOXRECOMP_HAVE_VK
+    if (s_rbg_vkr)
+        return rbg_vk_window_present(fr);
+#endif
+    fi_init_from_env();
+    if (s_fi.on && !s_fi.paused && !s_fi.tick_active) {
+        /* Game flip: capture AA'd frame; flip_pace presents blends. */
+        RbFrame copy = *fr;
+        if (s_gt_on && t_gt_mode == 1)
+            gt_call_sync(fi_capture_cb, &copy);
+        else
+            fi_capture(&copy);
+        if (s_fi.n == 1) {
+            s_fi.alpha = 1.0f;
+            s_fi.tick_active = 1;
+            {
+                int r = rb_window_present_raw(&s_fi.last);
+                s_fi.tick_active = 0;
+                return r;
+            }
+        }
+        return 1;
+    }
+    return rb_window_present_raw(fr);
+}
+int nv2a_rbgl_interp_tick(float alpha)
+{
+    int r;
+    fi_init_from_env();
+    if (!s_fi.on || s_fi.paused || !s_fi.have_last || s_fi.n < 1)
+        return 0;
+    if (alpha < 0.0f) alpha = 0.0f;
+    if (alpha > 1.0f) alpha = 1.0f;
+    s_fi.alpha = alpha;
+    s_fi.tick_active = 1;
+    r = rb_window_present_raw(&s_fi.last);
+    s_fi.tick_active = 0;
+    return r;
+}
+uint64_t nv2a_rbgl_interp_presents(void)
+{
+    return s_fi.presents;
 }
 #else
 /* v244: Linux. The context's own SDL window is the game window (shown at
@@ -1791,21 +2058,23 @@ static void gw_present_sdl(void *arg)
         return;
     xbox_PresentFit(cw, ch, &dw, &dh);
     dx = (cw - dw) / 2; dy = (ch - dh) / 2;
-    {
-        GLuint fx = rb_present_aa(f->tex, f->resolve ? f->resolve : f->fbo, f->w, f->h);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-        /* the default framebuffer takes no multisample blit (driver raises
-         * INVALID_OPERATION), so under MSAA read the resolve target */
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, fx ? fx
-                         : f->resolve ? f->resolve : f->fbo);
-    }
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glViewport(0, 0, cw, ch);
     rbg_bar_color(f->w, f->h);
     glClear(GL_COLOR_BUFFER_BIT);
-    glBlitFramebuffer(0, 0, f->w, f->h, dx, dy, dx + dw, dy + dh,
-                      GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    if (s_fi.tick_active && s_fi.n > 0 && s_fi.prog) {
+        fi_draw_blend(dx, dy, dw, dh, 0);
+    } else {
+        GLuint fx = rb_present_aa(f->tex, f->resolve ? f->resolve : f->fbo, f->w, f->h);
+        /* the default framebuffer takes no multisample blit (driver raises
+         * INVALID_OPERATION), so under MSAA read the resolve target */
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fx ? fx
+                         : f->resolve ? f->resolve : f->fbo);
+        glBlitFramebuffer(0, 0, f->w, f->h, dx, dy, dx + dw, dy + dh,
+                          GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    }
     rbg_row_fill(f->rowk, f->w, f->h, dx, dy, dw, dy + dh);
     if (s_rb_overlay) s_rb_overlay(cw, ch, 0);   /* v250 */
     gq_mark();
@@ -1818,21 +2087,19 @@ static void gw_present_sdl(void *arg)
     }
     gw_timing_swap();
     glEnable(GL_SCISSOR_TEST);
+    if (s_fi.tick_active)
+        s_fi.presents++;
 }
-int rb_window_present(const RbFrame *fr)
+static int rb_window_present_raw(const RbFrame *fr)
 {
     GwFrame f;
-#ifdef XBOXRECOMP_HAVE_VK
-    if (s_rbg_vkr)
-        return rbg_vk_window_present(fr);
-#endif
     if (!s_rb_win)
         return 0;
     if (!s_sdlw_state) {
         const char *v = getenv("RECOMP_GL_VSYNC");
         s_sdlw_state = 1;
         if (s_gt_on && t_gt_mode == 1)
-            glFinish();                    /* the context is the GL thread's now */
+            glFinish();
         SDL_GL_SetSwapInterval(v && v[0] == '1' ? 1 : 0);
         xbox_FramebufferWindowAttach(s_rb_win);
         xbox_FramebufferWindowGLOwned();
@@ -1841,13 +2108,60 @@ int rb_window_present(const RbFrame *fr)
     xbox_FramebufferWindowPump();
     f.fr = *fr;
     f.queued = TM_NOW();
-    if (s_gt_on && t_gt_mode == 1)
-        gt_call(gw_present_sdl, &f, sizeof f);
-    else
+    if (s_gt_on && t_gt_mode == 1) {
+        if (s_fi.tick_active)
+            gt_call_sync(gw_present_sdl, &f); /* sizeof not used by sync */
+        else
+            gt_call(gw_present_sdl, &f, sizeof f);
+    } else
         gw_present_sdl(&f);
     rb_bindings_lost();
     rb_fixed_lost();
     return 1;
+}
+int rb_window_present(const RbFrame *fr)
+{
+#ifdef XBOXRECOMP_HAVE_VK
+    if (s_rbg_vkr)
+        return rbg_vk_window_present(fr);
+#endif
+    fi_init_from_env();
+    if (s_fi.on && !s_fi.paused && !s_fi.tick_active) {
+        RbFrame copy = *fr;
+        if (s_gt_on && t_gt_mode == 1)
+            gt_call_sync(fi_capture_cb, &copy);
+        else
+            fi_capture(&copy);
+        if (s_fi.n == 1) {
+            s_fi.alpha = 1.0f;
+            s_fi.tick_active = 1;
+            {
+                int r = rb_window_present_raw(&s_fi.last);
+                s_fi.tick_active = 0;
+                return r;
+            }
+        }
+        return 1;
+    }
+    return rb_window_present_raw(fr);
+}
+int nv2a_rbgl_interp_tick(float alpha)
+{
+    int r;
+    fi_init_from_env();
+    if (!s_fi.on || s_fi.paused || !s_fi.have_last || s_fi.n < 1)
+        return 0;
+    if (alpha < 0.0f) alpha = 0.0f;
+    if (alpha > 1.0f) alpha = 1.0f;
+    s_fi.alpha = alpha;
+    s_fi.tick_active = 1;
+    r = rb_window_present_raw(&s_fi.last);
+    s_fi.tick_active = 0;
+    return r;
+}
+uint64_t nv2a_rbgl_interp_presents(void)
+{
+    return s_fi.presents;
 }
 #endif
 
