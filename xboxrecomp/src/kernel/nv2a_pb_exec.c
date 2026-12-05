@@ -6308,14 +6308,26 @@ static void tex_stage_method(uint32_t method, uint32_t param)
         record_tex_reg(method, param);
 }
 
-/* Frame cap. On the console a swap waits for the next vertical blank, so a
+/* Frame pacing. On the console a swap waits for the next vertical blank, so a
  * frame takes at least 1/60 s; here the flip completes at once, and a title
  * whose game logic runs once per frame -- JSRF's does -- runs fast as soon
- * as the renderer can exceed 60. RECOMP_FPS_CAP=<n> sets the cap (default
- * 60), 0 removes it. Sleeps for most of the wait and spins the last
- * millisecond, with the system timer at 1 ms so the sleep is accurate. */
+ * as the renderer can exceed 60.
+ *
+ * RECOMP_LOGIC_HZ=<n>  how often the game may finish a flip (default 60).
+ *                      This keeps gameplay at authentic wall-clock speed.
+ * RECOMP_FPS_CAP=<n>   how often the last frame is (re)shown while waiting
+ *                      for the next logic tick (default = LOGIC_HZ). Raise
+ *                      this (e.g. 120) for a smoother display without
+ *                      speeding the game. 0 = no present pacing / no wait.
+ *
+ * When FPS_CAP > LOGIC_HZ the flip presents first, then waits out the logic
+ * period while re-showing the frame (nv2a_gl_reshow) at the present rate.
+ * Sleeps for most of the wait and spins the last millisecond, with the
+ * system timer at 1 ms so the sleep is accurate. */
 volatile uint64_t g_pb_exec_ticks;      /* nv2a_pb_run, timed by the ack thread */
 static uint64_t s_perf_present, s_perf_pace;
+static int s_logic_hz = -1, s_fps_cap = -1;
+static uint64_t s_reshow_count;
 
 /* v68: how even the frames are. An average of 60 fps says nothing about a
  * stutter; the longest gap between flips and how many missed a 60 Hz slot
@@ -6374,41 +6386,106 @@ static void flip_pace(void)
     s_perf_pace += (uint64_t)(b.QuadPart - a.QuadPart);
 }
 
+static void flip_pace_init(void)
+{
+    static LARGE_INTEGER freq;
+    const char *fe, *le;
+    int fps, logic;
+
+    if (s_logic_hz >= 0)
+        return;
+    fe = getenv("RECOMP_FPS_CAP");
+    le = getenv("RECOMP_LOGIC_HZ");
+    fps = fe ? atoi(fe) : 60;
+    if (fps < 0) fps = 60;
+    if (le && le[0]) {
+        logic = atoi(le);
+        if (logic < 0) logic = 60;
+    } else if (fps > 60) {
+        /* High present rate without an explicit logic rate: keep authentic
+         * 60 Hz game steps and use FPS_CAP only for re-presents. */
+        logic = 60;
+    } else {
+        logic = fps;          /* legacy: one pacing rate for both */
+    }
+    if (logic > 0 && fps > 0 && fps < logic)
+        fps = logic;          /* cannot present slower than logic meaningfully */
+    s_fps_cap = fps;
+    s_logic_hz = logic;
+    QueryPerformanceFrequency(&freq);
+    (void)freq;
+#if defined(_WIN32)
+    {
+        typedef unsigned (__stdcall *tbp_t)(unsigned);
+        HMODULE w = LoadLibraryA("winmm.dll");
+        tbp_t tbp = w ? (tbp_t)(void *)GetProcAddress(w, "timeBeginPeriod") : NULL;
+        if (tbp)
+            tbp(1);
+    }
+#endif
+    if (s_logic_hz > 0 && s_fps_cap > s_logic_hz)
+        fprintf(stderr, "[GPU] logic %d Hz, present up to %d Hz (RECOMP_LOGIC_HZ / RECOMP_FPS_CAP)\n",
+                s_logic_hz, s_fps_cap);
+    else if (s_logic_hz > 0)
+        fprintf(stderr, "[GPU] frame rate capped at %d (RECOMP_FPS_CAP)\n", s_logic_hz);
+    else
+        fprintf(stderr, "[GPU] frame pacing off (RECOMP_LOGIC_HZ=0)\n");
+}
+
+/* 1 when FLIP_STALL should present before waiting (so re-shows can fill the
+ * display during the logic wait). */
+static int flip_pace_decoupled(void)
+{
+    flip_pace_init();
+    return s_logic_hz > 0 && s_fps_cap > s_logic_hz;
+}
+
 static void flip_pace_inner(void)
 {
-    static int cap = -1;
-    static LARGE_INTEGER freq, next;
+    static LARGE_INTEGER freq, next_logic, next_present;
     LARGE_INTEGER now;
-    long long period;
+    long long logic_period, present_period;
 
-    if (cap < 0) {
-        const char *e = getenv("RECOMP_FPS_CAP");
-        cap = e ? atoi(e) : 60;
-        QueryPerformanceFrequency(&freq);
-#if defined(_WIN32)
-        {
-            typedef unsigned (__stdcall *tbp_t)(unsigned);
-            HMODULE w = LoadLibraryA("winmm.dll");
-            tbp_t tbp = w ? (tbp_t)(void *)GetProcAddress(w, "timeBeginPeriod") : NULL;
-            if (tbp)
-                tbp(1);
-        }
-#endif
-        if (cap > 0)
-            fprintf(stderr, "[GPU] frame rate capped at %d (RECOMP_FPS_CAP)\n", cap);
-    }
-    if (cap <= 0 || !freq.QuadPart)
+    flip_pace_init();
+    if (s_logic_hz <= 0)
         return;
-    period = freq.QuadPart / cap;
+    if (!freq.QuadPart)
+        QueryPerformanceFrequency(&freq);
+    if (!freq.QuadPart)
+        return;
+    logic_period = freq.QuadPart / s_logic_hz;
+    present_period = (s_fps_cap > s_logic_hz)
+                   ? (freq.QuadPart / s_fps_cap) : logic_period;
     QueryPerformanceCounter(&now);
-    if (!next.QuadPart || now.QuadPart > next.QuadPart + 2 * period) {
+    if (!next_logic.QuadPart || now.QuadPart > next_logic.QuadPart + 2 * logic_period) {
         /* First frame, or far behind (a load, a stall): start over rather
          * than racing to catch up. */
-        next.QuadPart = now.QuadPart + period;
+        next_logic.QuadPart = now.QuadPart + logic_period;
+        next_present.QuadPart = now.QuadPart + present_period;
         return;
     }
-    while (now.QuadPart < next.QuadPart) {
-        long long left_ms = (next.QuadPart - now.QuadPart) * 1000 / freq.QuadPart;
+    while (now.QuadPart < next_logic.QuadPart) {
+        long long left_logic = next_logic.QuadPart - now.QuadPart;
+        long long left_ms;
+
+        if (s_fps_cap > s_logic_hz && present_period > 0) {
+            if (!next_present.QuadPart || now.QuadPart >= next_present.QuadPart) {
+                if (nv2a_gl_active()) {
+                    nv2a_gl_reshow();
+                    s_reshow_count++;
+                }
+                if (!next_present.QuadPart || now.QuadPart > next_present.QuadPart + 2 * present_period)
+                    next_present.QuadPart = now.QuadPart + present_period;
+                else
+                    next_present.QuadPart += present_period;
+            }
+            {
+                long long left_present = next_present.QuadPart - now.QuadPart;
+                if (left_present > 0 && left_present < left_logic)
+                    left_logic = left_present;
+            }
+        }
+        left_ms = left_logic * 1000 / freq.QuadPart;
 #if defined(_WIN32)
         if (left_ms >= 2)
             Sleep(1);
@@ -6422,7 +6499,7 @@ static void flip_pace_inner(void)
 #endif
         QueryPerformanceCounter(&now);
     }
-    next.QuadPart += period;
+    next_logic.QuadPart += logic_period;
 }
 
 /* RECOMP_MAX_INDICES=<n>: the per-batch index limit, for bisecting (the
@@ -6980,11 +7057,17 @@ static void exec_method_body(uint32_t subch, uint32_t method, uint32_t param)
          * more than 20 ms apart while the GPU kept up). Now each frame is
          * held to its slot, so they arrive 16.7 ms apart; the work for the
          * next frame was already queued, so nothing is lost.
-         * RECOMP_PACE_AFTER=1 restores the old order. */
+         * RECOMP_PACE_AFTER=1 restores the old order.
+         *
+         * When RECOMP_FPS_CAP > RECOMP_LOGIC_HZ (decoupled high-refresh),
+         * present first then wait: the wait re-shows this frame so the
+         * display can hit the present rate without extra game steps. */
         static int pace_after = -1;
+        int decouple;
         if (pace_after < 0)
             pace_after = getenv("RECOMP_PACE_AFTER") != NULL;
-        if (!pace_after)
+        decouple = flip_pace_decoupled();
+        if (!pace_after && !decouple)
             flip_pace();
         QueryPerformanceCounter(&pr0);
         {
@@ -7050,9 +7133,26 @@ static void exec_method_body(uint32_t subch, uint32_t method, uint32_t param)
         s_gpu.drawn_stale = 1;
         QueryPerformanceCounter(&pr1);
         s_perf_present += (uint64_t)(pr1.QuadPart - pr0.QuadPart);
-        if (pace_after)
+        if (pace_after || decouple)
             flip_pace();
         flip_interval_note();
+        {
+            static uint64_t last_log, last_reshow;
+            static LARGE_INTEGER freq;
+            LARGE_INTEGER now;
+            if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&now);
+            if (!last_log) last_log = (uint64_t)now.QuadPart;
+            if (freq.QuadPart && (uint64_t)now.QuadPart - last_log >= (uint64_t)freq.QuadPart * 2) {
+                uint64_t r = s_reshow_count - last_reshow;
+                if (s_fps_cap > s_logic_hz && s_logic_hz > 0)
+                    fprintf(stderr, "[GPU] logic ~%d Hz, reshows %llu in 2 s (~%.0f present/s with flips)\n",
+                            s_logic_hz, (unsigned long long)r,
+                            (double)r / 2.0 + (double)s_logic_hz);
+                last_log = (uint64_t)now.QuadPart;
+                last_reshow = s_reshow_count;
+            }
+        }
 
         if (pb_verbose()) {
             static unsigned n;

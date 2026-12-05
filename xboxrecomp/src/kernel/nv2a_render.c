@@ -3154,6 +3154,13 @@ static void game_unhold(void)
     Sleep(50);                            /* ~30 APU frames: the voices run, the interrupt is taken */
 }
 
+void nv2a_gl_reshow(void)
+{
+    if (!s_last_win || s_state != 1)
+        return;
+    gl_window_present(s_last_win);
+}
+
 void nv2a_gl_quit_hold(void)
 {
     if (!xbox_DialogOpen() || !s_last_win || s_state != 1)

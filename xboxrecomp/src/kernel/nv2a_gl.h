@@ -201,6 +201,11 @@ void nv2a_gl_sync_to_guest(uint32_t surf_va);
  * 0 when there is nothing new to show yet. */
 uint32_t nv2a_gl_present(uint32_t surf_va);
 
+/* Re-present the last frame shown in the game window (no new guest flip).
+ * Used while FLIP_STALL waits for the logic tick so the display can run at
+ * RECOMP_FPS_CAP (e.g. 120) while game logic stays at RECOMP_LOGIC_HZ (60). */
+void nv2a_gl_reshow(void);
+
 /* Frame boundary: per-frame texture validation restarts. */
 void nv2a_gl_end_frame(void);
 void nv2a_gl_idle(uint32_t draws);   /* v241: shaders built ahead on light frames */
