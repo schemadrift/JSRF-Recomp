@@ -126,7 +126,8 @@ NAMES = ("DSOUND_IDirectSound_SetI3DL2Listener", "DSOUND_IDirectSound_SetEffectD
          "sub_001A24A3",
          # True-120: frame-unit skate motion scaled by STEP_SCALE (recomp_manual.c)
          "sub_0009B240", "sub_000A1BE0", "sub_000982B0",
-         "sub_00091AC0", "sub_00091C30", "sub_00091D70")
+         "sub_00091AC0", "sub_00091C30", "sub_00091D70",
+         "sub_0008C790")
 
 
 def main():
