@@ -3287,7 +3287,10 @@ void sub_001BAF70(void)
  * RECOMP_CAM_ORBIT=0: the original camera. RECOMP_CAM_INVERT_X=1,
  * RECOMP_CAM_INVERT_Y=1: inverted; RECOMP_CAM_SENS (default 1.0): speed.
  * RECOMP_CAM_DEADZONE (0..0.9, default 0.20): right-stick dead zone before
- * the orbit camera starts turning. RECOMP_CAM_LOG=1: its state twice a second. */
+ * the orbit camera starts turning. RECOMP_CAM_HOLD (seconds, default 1.0):
+ * how long the orbit view stays after the stick is let go while skating
+ * before easing back; lower = snappier. RECOMP_CAM_LOG=1: its state twice
+ * a second. */
 extern void sub_000A5070_gen(void);
 extern void sub_000A28B0_gen(void);
 int jsrf_camwall_apply(uint32_t cam, int own_line);   /* v312z: jsrf_camwall.c */
@@ -3309,6 +3312,7 @@ static struct {
     int      on, inv_x, inv_y, log;
     float    sens;
     float    dead;              /* RECOMP_CAM_DEADZONE, default 0.20 */
+    float    hold;              /* RECOMP_CAM_HOLD, default RCAM_HOLD */
     volatile float rx, ry;      /* player 1's right stick, dead zone out */
     volatile int   lt;
     volatile DWORD take_until;  /* the stick is the camera's, not the game's, until then */
@@ -3354,7 +3358,7 @@ static int rcam_init(void)
         const char *e = getenv("RECOMP_CAM_ORBIT"), *p = getenv("RECOMP_USB_PADS");
         const char *ix = getenv("RECOMP_CAM_INVERT_X"), *iy = getenv("RECOMP_CAM_INVERT_Y");
         const char *se = getenv("RECOMP_CAM_SENS"), *lg = getenv("RECOMP_CAM_LOG");
-        const char *dz = getenv("RECOMP_CAM_DEADZONE");
+        const char *dz = getenv("RECOMP_CAM_DEADZONE"), *ho = getenv("RECOMP_CAM_HOLD");
         int multi = p && atoi(p) > 1;
         s_rcam.on = !(e && e[0] == '0') && !multi;
         s_rcam.inv_x = ix && ix[0] == '1';
@@ -3363,12 +3367,14 @@ static int rcam_init(void)
         if (!(s_rcam.sens > 0.0f && s_rcam.sens < 20.0f)) s_rcam.sens = 1.0f;
         s_rcam.dead = dz ? (float)atof(dz) : RCAM_DEAD_DEFAULT;
         if (!(s_rcam.dead >= 0.0f && s_rcam.dead < 0.9f)) s_rcam.dead = RCAM_DEAD_DEFAULT;
+        s_rcam.hold = ho ? (float)atof(ho) : RCAM_HOLD;
+        if (!(s_rcam.hold >= 0.05f && s_rcam.hold <= 4.0f)) s_rcam.hold = RCAM_HOLD;
         s_rcam.log = lg && lg[0] == '1';
         if (s_rcam.on) g_xbox_pad_filter = rcam_pad;
         fprintf(stderr, "[CAM] camera on the right stick %s%s (RECOMP_CAM_ORBIT=0: the original;"
-                " sens %.2f deadzone %.2f)\n",
+                " sens %.2f deadzone %.2f hold %.2fs)\n",
                 s_rcam.on ? "on" : "off", multi ? " (off in multiplayer)" : "",
-                s_rcam.sens, s_rcam.dead);
+                s_rcam.sens, s_rcam.dead, s_rcam.hold);
     }
     return s_rcam.on;
 }
@@ -3440,7 +3446,7 @@ static void rcam_apply(uint32_t cam)
     {
         static int was_moving;
         if (moving && !was_moving && s_rcam.rx == 0.0f && s_rcam.ry == 0.0f) {
-            s_rcam.idle = RCAM_HOLD;
+            s_rcam.idle = s_rcam.hold;
             /* v266i: the turn is handed to the game's camera itself (below) */
             s_rcam.commit = s_rcam.yaw != 0.0f;
             s_rcam.setoff_t = 0.6f;     /* v266j: up / down eases back quicker */
@@ -3471,7 +3477,7 @@ static void rcam_apply(uint32_t cam)
         if (s_rcam.was_turning) {
             s_rcam.commit = s_rcam.yaw != 0.0f;
             s_rcam.follow_t = 0.0f;
-            s_rcam.idle = RCAM_HOLD;
+            s_rcam.idle = s_rcam.hold;
         }
         s_rcam.idle += dt;
         if (s_rcam.follow_t > 0.0f) {
@@ -3506,7 +3512,7 @@ static void rcam_apply(uint32_t cam)
             s_rcam.follow_t -= dt;
             if (s_rcam.follow_t < 0.0f) s_rcam.follow_t = 0.0f;
         }
-        if (s_rcam.idle > RCAM_HOLD) {
+        if (s_rcam.idle > s_rcam.hold) {
             /* v266j: just after setting off, up / down in about 0.3 s (e-fold
              * 0.1 s), and the left / right not eased on the frame it is
              * handed over: that frame's easing (7 degrees of 177 in

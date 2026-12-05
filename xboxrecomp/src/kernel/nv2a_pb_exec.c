@@ -6322,8 +6322,9 @@ static void tex_stage_method(uint32_t method, uint32_t param)
  * When FPS_CAP > LOGIC_HZ the flip captures the frame first, then waits out
  * the logic period while presenting temporal blends of the previous and
  * current frames (nv2a_gl_interp_tick) at the present rate — unique motion
- * at CAP Hz, not frame-holds. Sleeps for most of the wait and spins the last
- * millisecond, with the system timer at 1 ms so the sleep is accurate. */
+ * at CAP Hz, not frame-holds. The blend is motion-adaptive (see nv2a_rb_gl.c:
+ * RECOMP_INTERP_BIAS / GHOST / SHARP). Sleeps for most of the wait and spins
+ * the last millisecond, with the system timer at 1 ms so the sleep is accurate. */
 volatile uint64_t g_pb_exec_ticks;      /* nv2a_pb_run, timed by the ack thread */
 static uint64_t s_perf_present, s_perf_pace;
 static int s_logic_hz = -1, s_fps_cap = -1;

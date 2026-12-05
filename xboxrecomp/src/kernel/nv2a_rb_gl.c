@@ -1314,16 +1314,54 @@ void rb_window_stats(uint64_t *frames, double *behind_avg, uint64_t *behind_max,
  * Holds of the same image look like 60 Hz and raced the async GL present
  * queue (weird animation). Instead: one-frame display latency, blend the
  * previous and current game frames across the logic period at the present
- * rate so motion is unique at e.g. 120 Hz while logic stays at 60. */
+ * rate so motion is unique at e.g. 120 Hz while logic stays at 60.
+ *
+ * Linear crossfade ghosts hard on skating motion. Defaults bias the timeline
+ * toward the current frame, prefer the current sample where local luminance
+ * changed a lot (cuts / fast edges), and apply a light unsharp after the mix
+ * so blended frames stay crisp. Tunables:
+ *   RECOMP_INTERP_BIAS   pow curve on alpha (default 0.72; lower = snap sooner)
+ *   RECOMP_INTERP_GHOST  0..1 motion-adaptive prefer-current (default 0.55)
+ *   RECOMP_INTERP_SHARP  post-mix sharpen (default 0.22; 0 = off) */
 static const char *FI_FS =
 "#version 330 core\n"
 "uniform sampler2D u_a;\n"
 "uniform sampler2D u_b;\n"
 "uniform float u_alpha;\n"
+"uniform float u_bias;\n"
+"uniform float u_ghost;\n"
+"uniform float u_sharp;\n"
 "in vec2 v_uv;\n"
 "out vec4 o_col;\n"
 "void main() {\n"
-"  o_col = mix(texture(u_a, v_uv), texture(u_b, v_uv), clamp(u_alpha, 0.0, 1.0));\n"
+"  vec4 A = texture(u_a, v_uv);\n"
+"  vec4 B = texture(u_b, v_uv);\n"
+"  float la = dot(A.rgb, vec3(0.299, 0.587, 0.114));\n"
+"  float lb = dot(B.rgb, vec3(0.299, 0.587, 0.114));\n"
+"  float motion = abs(la - lb);\n"
+"  float a = clamp(u_alpha, 0.0, 1.0);\n"
+"  float bias = clamp(u_bias, 0.2, 2.0);\n"
+"  a = pow(a, bias);\n"
+"  float g = clamp(u_ghost, 0.0, 1.0);\n"
+"  a = mix(a, 1.0, clamp(motion * (2.5 + 5.0 * g), 0.0, 1.0) * g);\n"
+"  vec3 c = mix(A.rgb, B.rgb, a);\n"
+"  float sh = max(u_sharp, 0.0);\n"
+"  if (sh > 0.001) {\n"
+"    vec2 px = 1.0 / vec2(textureSize(u_b, 0));\n"
+"    vec3 blurA = (\n"
+"      texture(u_a, v_uv + vec2( px.x, 0.0)).rgb +\n"
+"      texture(u_a, v_uv + vec2(-px.x, 0.0)).rgb +\n"
+"      texture(u_a, v_uv + vec2(0.0,  px.y)).rgb +\n"
+"      texture(u_a, v_uv + vec2(0.0, -px.y)).rgb) * 0.25;\n"
+"    vec3 blurB = (\n"
+"      texture(u_b, v_uv + vec2( px.x, 0.0)).rgb +\n"
+"      texture(u_b, v_uv + vec2(-px.x, 0.0)).rgb +\n"
+"      texture(u_b, v_uv + vec2(0.0,  px.y)).rgb +\n"
+"      texture(u_b, v_uv + vec2(0.0, -px.y)).rgb) * 0.25;\n"
+"    vec3 blur = mix(blurA, blurB, a);\n"
+"    c = c + (c - blur) * sh;\n"
+"  }\n"
+"  o_col = vec4(clamp(c, 0.0, 1.0), 1.0);\n"
 "}\n";
 
 static struct {
@@ -1331,15 +1369,15 @@ static struct {
     int w, h, idx, n;
     GLuint tex[2], fbo[2];
     GLuint prog, vao, samp;
-    GLint l_a, l_b, l_alpha;
-    float alpha;
+    GLint l_a, l_b, l_alpha, l_bias, l_ghost, l_sharp;
+    float alpha, bias, ghost, sharp;
     RbFrame last;
     uint64_t presents;
 } s_fi;
 
 static void fi_init_from_env(void)
 {
-    const char *fe, *le;
+    const char *fe, *le, *eb, *eg, *es;
     int fps, logic;
     if (s_fi.inited)
         return;
@@ -1356,9 +1394,22 @@ static void fi_init_from_env(void)
     else
         logic = fps;
     s_fi.on = (logic > 0 && fps > logic);
+    s_fi.bias = 0.72f;
+    s_fi.ghost = 0.55f;
+    s_fi.sharp = 0.22f;
+    eb = getenv("RECOMP_INTERP_BIAS");
+    eg = getenv("RECOMP_INTERP_GHOST");
+    es = getenv("RECOMP_INTERP_SHARP");
+    if (eb && eb[0]) s_fi.bias = (float)atof(eb);
+    if (eg && eg[0]) s_fi.ghost = (float)atof(eg);
+    if (es && es[0]) s_fi.sharp = (float)atof(es);
+    if (!(s_fi.bias >= 0.2f && s_fi.bias <= 2.0f)) s_fi.bias = 0.72f;
+    if (!(s_fi.ghost >= 0.0f && s_fi.ghost <= 1.0f)) s_fi.ghost = 0.55f;
+    if (!(s_fi.sharp >= 0.0f && s_fi.sharp <= 1.5f)) s_fi.sharp = 0.22f;
     if (s_fi.on)
         fprintf(stderr, "[GL] frame interpolation %d Hz logic -> %d Hz present "
-                "(one-frame latency blend; not frame-holds)\n", logic, fps);
+                "(adaptive blend bias=%.2f ghost=%.2f sharp=%.2f; not frame-holds)\n",
+                logic, fps, s_fi.bias, s_fi.ghost, s_fi.sharp);
 }
 
 static int fi_ensure_prog(void)
@@ -1381,6 +1432,9 @@ static int fi_ensure_prog(void)
     s_fi.l_a = glGetUniformLocation(s_fi.prog, "u_a");
     s_fi.l_b = glGetUniformLocation(s_fi.prog, "u_b");
     s_fi.l_alpha = glGetUniformLocation(s_fi.prog, "u_alpha");
+    s_fi.l_bias = glGetUniformLocation(s_fi.prog, "u_bias");
+    s_fi.l_ghost = glGetUniformLocation(s_fi.prog, "u_ghost");
+    s_fi.l_sharp = glGetUniformLocation(s_fi.prog, "u_sharp");
     return 1;
 }
 
@@ -1460,6 +1514,9 @@ static void fi_draw_blend(int dx, int dy, int dw, int dh, int flip_y)
     glUniform1i(s_fi.l_a, 0);
     glUniform1i(s_fi.l_b, 1);
     glUniform1f(s_fi.l_alpha, a);
+    if (s_fi.l_bias >= 0) glUniform1f(s_fi.l_bias, s_fi.bias);
+    if (s_fi.l_ghost >= 0) glUniform1f(s_fi.l_ghost, s_fi.ghost);
+    if (s_fi.l_sharp >= 0) glUniform1f(s_fi.l_sharp, s_fi.sharp);
     /* FXAA_VS writes v_uv = p with y up; DXGI wants y flipped via blit before.
      * Hist textures are stored GL-upright (same as AA output). For DXGI the
      * caller flips with blit coords; for WGL/SDL default FB, y is bottom-up
